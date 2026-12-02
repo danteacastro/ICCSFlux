@@ -53,11 +53,18 @@ interface ModuleTypeInfo {
   alt_category?: string      // For combo modules: alternative category
   alt_prefix?: string        // For combo modules: channel prefix that uses alt type (e.g., "ci" for current)
   alt_index_start?: number   // For combo modules: channel index where alt type starts (e.g., 8 for NI 9207 ai8+)
+  // For fixed-direction DI+DO combo modules: per-line direction comes from what
+  // discovery reported (DAQmx di_lines vs do_lines), not from the module table.
+  digital_direction_from_discovery?: boolean
+  // Bidirectional DIO module (NI 9401/9402/9403): each line is imported ONCE as
+  // digital_input, flagged `bidirectional`, and the user picks DI/DO afterwards.
+  bidirectional?: boolean
 }
 
 const NI_MODULE_TYPES: Record<string, ModuleTypeInfo> = {
   // ===== DIGITAL INPUT MODULES =====
-  'NI 9375': { channel_type: 'digital_input', category: 'digital' },   // 16-ch DI + 16-ch DO combo
+  // NI 9375: 16 DI + 16 DO combo — each line's direction is taken from discovery
+  'NI 9375': { channel_type: 'digital_input', category: 'digital', digital_direction_from_discovery: true },
   'NI 9411': { channel_type: 'digital_input', category: 'digital' },   // 6-ch DI, differential
   'NI 9421': { channel_type: 'digital_input', category: 'digital' },   // 8-ch DI, 24V sinking
   'NI 9422': { channel_type: 'digital_input', category: 'digital' },   // 8-ch DI, 24-60V sinking
@@ -76,10 +83,11 @@ const NI_MODULE_TYPES: Record<string, ModuleTypeInfo> = {
   'NI 9478': { channel_type: 'digital_output', category: 'digital' },  // 16-ch DO, 24V sourcing
 
   // ===== BIDIRECTIONAL DIGITAL I/O MODULES =====
-  // For these, channel direction is determined by configuration, default to input
-  'NI 9401': { channel_type: 'digital_input', category: 'digital' },   // 8-ch bidirectional DIO
-  'NI 9402': { channel_type: 'digital_input', category: 'digital' },   // 4-ch bidirectional DIO
-  'NI 9403': { channel_type: 'digital_input', category: 'digital' },   // 32-ch bidirectional TTL
+  // Direction is user-configured after import (DIO badge + DI/DO selector);
+  // imported as input by default.
+  'NI 9401': { channel_type: 'digital_input', category: 'digital', bidirectional: true },   // 8-ch bidirectional DIO
+  'NI 9402': { channel_type: 'digital_input', category: 'digital', bidirectional: true },   // 4-ch bidirectional DIO
+  'NI 9403': { channel_type: 'digital_input', category: 'digital', bidirectional: true },   // 32-ch bidirectional TTL
 
   // ===== ANALOG INPUT - VOLTAGE =====
   'NI 9201': { channel_type: 'voltage_input', category: 'voltage' },   // 8-ch ±10V
@@ -170,7 +178,11 @@ const NI_MODULE_TYPES: Record<string, ModuleTypeInfo> = {
  * @param channelName - Physical channel name (e.g., "Mod4/port0/line0", "Mod1/ai0", "Mod1/ci0")
  * @returns { channel_type, category } or null if module not recognized
  */
-function getModuleChannelType(productType: string, channelName?: string): { channel_type: string, category: string } | null {
+function getModuleChannelType(
+  productType: string,
+  channelName?: string,
+  discoveredType?: string  // backend-reported per-channel type/category (e.g. 'do', 'digital_output')
+): { channel_type: string, category: string } | null {
   // Extract base model number (e.g., "NI 9472" from "NI 9472 (Spring)")
   const match = productType.match(/^(NI\s*\d{4})/i)
   if (!match) return null
@@ -179,6 +191,16 @@ function getModuleChannelType(productType: string, channelName?: string): { chan
   const moduleInfo = NI_MODULE_TYPES[baseModel]
 
   if (!moduleInfo) return null
+
+  // Fixed-direction DI+DO combo (NI 9375): the module table can't know which
+  // lines are outputs — DAQmx enumerates them separately (di_lines / do_lines)
+  // and discovery tags each one. cDAQ reports 'di'/'do' (+ category
+  // 'digital_input'/'digital_output'); cRIO reports 'digital_input'/'digital_output'.
+  if (moduleInfo.digital_direction_from_discovery && discoveredType) {
+    const t = discoveredType.toLowerCase()
+    if (t === 'do' || t === 'digital_output') return { channel_type: 'digital_output', category: 'digital' }
+    if (t === 'di' || t === 'digital_input') return { channel_type: 'digital_input', category: 'digital' }
+  }
 
   // Check if this is a combo module with alternate type
   if (channelName) {
@@ -208,6 +230,31 @@ function getModuleChannelType(productType: string, channelName?: string): { chan
     channel_type: moduleInfo.channel_type,
     category: moduleInfo.category
   }
+}
+
+/** True for bidirectional DIO modules (NI 9401/9402/9403) — see ModuleTypeInfo.bidirectional. */
+function isBidirectionalModule(productType: string): boolean {
+  const match = productType.match(/^(NI\s*\d{4})/i)
+  if (!match) return false
+  return !!NI_MODULE_TYPES[match[1]!.replace(/\s+/g, ' ')]?.bidirectional
+}
+
+/**
+ * Channels of a discovered module as shown in the discovery tree. Bidirectional
+ * DIO modules list every line twice (di + do, same physical name); collapse
+ * those to one row tagged 'dio' so each line appears — and keys — once.
+ */
+function discoveryTreeChannels(module: any): any[] {
+  const chans: any[] = module?.channels || []
+  if (!isBidirectionalModule(module?.product_type || '')) return chans
+  const seen = new Set<string>()
+  const out: any[] = []
+  for (const ch of chans) {
+    if (seen.has(ch.name)) continue
+    seen.add(ch.name)
+    out.push({ ...ch, channel_type: 'dio', description: ch.description?.replace(/^Digital (Input|Output)/, 'Digital I/O') })
+  }
+  return out
 }
 
 // MQTT connection - get from parent or create new
@@ -1896,6 +1943,22 @@ function updateChannelField(channelName: string, field: string, value: any) {
     propagateCounterThreshold(channelName, coerced)
   }
   markDirty()
+}
+
+// Flip a bidirectional DIO line (NI 9401/9402/9403) between input and output.
+// Used by both the row's type cell and the side panel. The <select> is snapped
+// back to the stored value right away; the store (and so the select, and which
+// DI/DO tab the channel appears under) updates when the backend confirms.
+function setDioDirection(channelName: string, event: Event) {
+  const sel = event.target as HTMLSelectElement
+  const requested = sel.value
+  const config = store.channels[channelName]
+  if (!config) return
+  sel.value = config.channel_type
+  if (!config.bidirectional) return
+  if (requested !== 'digital_input' && requested !== 'digital_output') return
+  if (requested === config.channel_type) return
+  updateChannelField(channelName, 'channel_type', requested)
 }
 
 // ---------------------------------------------------------------------------
@@ -3642,7 +3705,19 @@ function addSelectedChannels() {
   // Build channel configs for bulk create
   const channelsToCreate: any[] = []
 
+  // DAQmx enumerates every line of a bidirectional DIO module twice (once in
+  // di_lines, once in do_lines) under the SAME physical name. Import each such
+  // line once — the user picks its direction afterwards.
+  const seenBidirectional = new Set<string>()
+
   selectedChannels.forEach((ch) => {
+    const bidirectional = isBidirectionalModule(ch.module_name || '')
+    if (bidirectional) {
+      const key = `${ch.node_id || ''}|${ch.name}`
+      if (seenBidirectional.has(key)) return
+      seenBidirectional.add(key)
+    }
+
     const tagName = `tag_${tagNum}`
     tagNum++
 
@@ -3651,7 +3726,7 @@ function addSelectedChannels() {
     // This is more reliable than trusting backend-reported channel_type
     let hwType: string  // Hardware type: analog_input, analog_output, digital_input, digital_output
     let category: string  // Measurement category: thermocouple, voltage, current_output, etc.
-    const moduleTypeInfo = getModuleChannelType(ch.module_name || '', ch.name)
+    const moduleTypeInfo = getModuleChannelType(ch.module_name || '', ch.name, ch.category || ch.channel_type)
 
     if (moduleTypeInfo) {
       // Module recognized - use strict type mapping
@@ -3690,6 +3765,8 @@ function addSelectedChannels() {
       // Thermocouple defaults - Type K is most common
       thermocouple_type: category === 'thermocouple' ? 'K' : null,
       cjc_source: category === 'thermocouple' ? 'internal' : null,
+      // Bidirectional DIO line: direction is user-selectable after import
+      bidirectional,
       // Source tracking (for multi-node systems)
       // For cRIO/Opto22: use node_id (e.g., "crio-001", "opto22-001")
       // For cDAQ: use chassis_name (e.g., "cDAQ-9189") for identification
@@ -3704,7 +3781,7 @@ function addSelectedChannels() {
 
   // Show populating indicator
   isPopulating.value = true
-  const channelCount = selectedChannels.length
+  const channelCount = channelsToCreate.length
 
   // Use bulk create for efficiency (sends all at once)
   mqtt.bulkCreateChannels(channelsToCreate)
@@ -4533,7 +4610,8 @@ function formatChannelType(type: ChannelType): string {
     script: 'SCR',
     system: 'SYS',
   }
-  return typeMap[type] || type
+  // Unmapped (e.g. discovery's raw 'di'/'do'/'dio') — show as an uppercase abbreviation
+  return typeMap[type] || String(type).toUpperCase()
 }
 
 // Channel configuration editing
@@ -4779,6 +4857,18 @@ watch(() => activeTypeTab.value, () => {
   // Clear table selections when switching tabs
   selectedTableChannels.value.clear()
 })
+
+// A bidirectional DIO line's direction changed (row or side panel) while its
+// panel is open: if it left the current tab, close the panel; otherwise rebuild
+// it so the DI-/DO-specific sections match the new type.
+watch(() => selectedChannel.value ? store.channels[selectedChannel.value]?.channel_type : undefined,
+  (newType, oldType) => {
+    const name = selectedChannel.value
+    if (!name || !showConfigPanel.value || !newType || !oldType || newType === oldType) return
+    if (!store.channels[name]?.bidirectional) return
+    if (filteredChannels.value.some(([n]) => n === name)) openChannelConfig(name)
+    else closeConfigPanel()
+  })
 
 // Coerce a form value (string from a number input, number, '', null) to a
 // number or null — limits must be sent as numbers, not "" or NaN.
@@ -6114,7 +6204,27 @@ watch(
                 />
               </td>
               <td class="col-type">
-                <span class="type-badge" :class="config.channel_type">
+                <!-- Bidirectional DIO line: DIO marker + DI/DO selector. Changing it
+                     moves the channel to the matching DI/DO tab. -->
+                <span
+                  v-if="config.bidirectional"
+                  class="dio-type"
+                  :title="canEdit ? 'Bidirectional DIO line — choose input (DI) or output (DO)' : 'Bidirectional DIO line — enter Edit mode to change direction'"
+                >
+                  <span class="dio-tag">DIO</span>
+                  <select
+                    class="type-badge dio-select"
+                    :class="config.channel_type"
+                    :value="config.channel_type"
+                    :disabled="!canEdit"
+                    @click.stop
+                    @change="setDioDirection(name, $event)"
+                  >
+                    <option value="digital_input">DI</option>
+                    <option value="digital_output">DO</option>
+                  </select>
+                </span>
+                <span v-else class="type-badge" :class="config.channel_type">
                   {{ formatChannelType(config.channel_type) }}
                 </span>
               </td>
@@ -7190,6 +7300,19 @@ watch(
                 </select>
                 <span class="form-hint">NI-DAQmx hardware address — same-type channels only</span>
               </div>
+              <!-- Bidirectional DIO line: same selector as the row's type cell -->
+              <div class="form-row" v-if="!editingModbus && store.channels[editingConfig.name]?.bidirectional">
+                <label>Direction <span class="dio-tag">DIO</span></label>
+                <select
+                  :value="store.channels[editingConfig.name]?.channel_type"
+                  :disabled="!canEdit"
+                  @change="setDioDirection(editingConfig.name, $event)"
+                >
+                  <option value="digital_input">Input (DI)</option>
+                  <option value="digital_output">Output (DO)</option>
+                </select>
+                <span class="form-hint">Bidirectional line — applies immediately; the channel moves to the DI or DO tab</span>
+              </div>
               <!-- display_name removed - TAG is the only identifier -->
               <div class="form-row-group">
                 <div class="form-row half">
@@ -8228,13 +8351,13 @@ watch(
                         />
                         <span class="tree-name">Slot {{ module.slot }}: {{ module.product_type }}</span>
                         <span class="tree-desc">{{ module.description }}</span>
-                        <span class="tree-count">{{ module.channels?.length || 0 }} ch</span>
+                        <span class="tree-count">{{ discoveryTreeChannels(module).length }} ch</span>
                       </div>
 
                       <!-- Channels within Module -->
                       <div v-if="expandedModules.has(module.name)" class="tree-children channel-list">
                         <div
-                          v-for="channel in module.channels"
+                          v-for="channel in discoveryTreeChannels(module)"
                           :key="channel.name"
                           class="tree-channel"
                           :class="{ selected: selectedDiscoveryChannels.includes(channel.name), 'in-use': usedPhysicalChannels[channel.name] }"
@@ -8272,13 +8395,13 @@ watch(
                     />
                     <span class="tree-name">{{ device.product_type }}</span>
                     <span class="tree-desc">{{ device.description }}</span>
-                    <span class="tree-count">{{ device.channels?.length || 0 }} ch</span>
+                    <span class="tree-count">{{ discoveryTreeChannels(device).length }} ch</span>
                   </div>
 
                   <!-- Channels -->
                   <div v-if="expandedModules.has(device.name)" class="tree-children channel-list">
                     <div
-                      v-for="channel in device.channels"
+                      v-for="channel in discoveryTreeChannels(device)"
                       :key="channel.name"
                       class="tree-channel"
                       :class="{ selected: selectedDiscoveryChannels.includes(channel.name), 'in-use': usedPhysicalChannels[channel.name] }"
@@ -8354,13 +8477,13 @@ watch(
                         />
                         <span class="tree-name">Slot {{ module.slot }}: {{ module.product_type }}</span>
                         <span class="tree-desc">{{ module.description }}</span>
-                        <span class="tree-count">{{ module.channels?.length || 0 }} ch</span>
+                        <span class="tree-count">{{ discoveryTreeChannels(module).length }} ch</span>
                       </div>
 
                       <!-- Channels within Module -->
                       <div v-if="expandedModules.has(module.name)" class="tree-children channel-list">
                         <div
-                          v-for="channel in module.channels"
+                          v-for="channel in discoveryTreeChannels(module)"
                           :key="channel.name"
                           class="tree-channel"
                           :class="{ selected: selectedDiscoveryChannels.includes(channel.name), 'in-use': usedPhysicalChannels[channel.name] }"
@@ -8440,13 +8563,13 @@ watch(
                         />
                         <span class="tree-name">Slot {{ module.slot }}: {{ module.product_type }}</span>
                         <span class="tree-desc">{{ module.description }}</span>
-                        <span class="tree-count">{{ module.channels?.length || 0 }} ch</span>
+                        <span class="tree-count">{{ discoveryTreeChannels(module).length }} ch</span>
                       </div>
 
                       <!-- Channels within Module -->
                       <div v-if="expandedModules.has(module.name)" class="tree-children channel-list">
                         <div
-                          v-for="channel in module.channels"
+                          v-for="channel in discoveryTreeChannels(module)"
                           :key="channel.name"
                           class="tree-channel"
                           :class="{ selected: selectedDiscoveryChannels.includes(channel.name), 'in-use': usedPhysicalChannels[channel.name] }"
@@ -10527,6 +10650,42 @@ watch(
 .type-badge.digital_input { background: #38bdf8; color: #1c1917; }         /* Light blue — DI */
 .type-badge.digital_output { background: #1d4ed8; color: #fff; }           /* Darker blue — DO */
 .type-badge.resistance { background: #3f3f46; color: #d4d4d8; }            /* Zinc — resistance */
+/* Bidirectional DIO (discovery tree, before a direction is chosen) — split DI/DO blue */
+.type-badge.dio { background: linear-gradient(90deg, #38bdf8 50%, #1d4ed8 50%); color: #fff; text-shadow: 0 0 2px #000; }
+
+/* Bidirectional DIO line in the table: outlined "DIO" marker + DI/DO selector
+   that keeps the normal DI/DO badge color of the current direction. */
+.dio-type {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.dio-tag {
+  display: inline-block;
+  padding: 1px 4px;
+  border: 1px solid #38bdf8;
+  border-radius: 3px;
+  color: #38bdf8;
+  font-size: 0.6rem;
+  font-weight: 700;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+.dio-select {
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+  appearance: auto;
+}
+.dio-select:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.dio-select option {
+  background: var(--bg-secondary, #1e1e1e);
+  color: var(--text-primary, #fff);
+}
 
 /* Numeric column centering (ALL tab) */
 .channel-table td.col-numeric {

@@ -1208,6 +1208,7 @@ export function useMqtt(prefix: string = 'nisystem') {
           invert: ch.invert,
           default_state: ch.default_state,
           default_value: ch.default_value,
+          bidirectional: ch.bidirectional,
           // Analog output user setpoint (mA-OUT / V-OUT)
           output_setpoint: ch.output_setpoint,
           // Input terminal configuration (AI + CI channels)

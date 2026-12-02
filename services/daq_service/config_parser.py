@@ -354,6 +354,10 @@ class ChannelConfig:
     invert: bool = False
     default_state: bool = False
     default_value: float = 0.0
+    # Line lives on a bidirectional DIO module (NI 9401/9402/9403): the user may
+    # flip channel_type between digital_input and digital_output after import.
+    # Fixed-direction modules (e.g. NI 9375's separate DI/DO banks) are False.
+    bidirectional: bool = False
 
     # Analog output user setpoint — value the user wants written to a
     # voltage_output / current_output channel. Persisted in the project so
@@ -770,6 +774,7 @@ def load_config(config_path: str) -> NISystemConfig:
                 invert=parse_bool(sec.get('invert', 'false')),
                 default_state=parse_bool(sec.get('default_state', 'false')),
                 default_value=float(sec.get('default_value', 0.0)),
+                bidirectional=parse_bool(sec.get('bidirectional', 'false')),
                 output_setpoint=float(sec.get('output_setpoint', 0.0)),
                 low_limit=float(sec['low_limit']) if 'low_limit' in sec else None,
                 high_limit=float(sec['high_limit']) if 'high_limit' in sec else None,

@@ -195,6 +195,10 @@ class NodeConfig:
     # within this timeout, transition to safe state. 0 = disabled.
     comm_watchdog_timeout_s: float = 30.0
 
+    # DI polling rate (Hz). Must match config.NodeConfig — run_crio_v2.py uses
+    # this class when no config file exists (fresh deploy).
+    di_poll_rate_hz: float = 20.0
+
     channels: Dict[str, ChannelConfig] = field(default_factory=dict)
 
     @classmethod

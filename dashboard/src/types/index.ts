@@ -233,6 +233,9 @@ export interface ChannelConfig {
 
   // Digital I/O
   logic_level?: '5V' | '24V'
+  // Line on a bidirectional DIO module (NI 9401/9402/9403): user can flip
+  // channel_type between digital_input and digital_output after import.
+  bidirectional?: boolean
 
   // Ranges
   voltage_range?: number | string  // Can be number or string like "±10V"

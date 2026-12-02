@@ -932,6 +932,7 @@ class DAQService:
                     # Digital
                     invert=ch_data.get("invert", False),
                     default_state=ch_data.get("default_state", False),
+                    bidirectional=bool(ch_data.get("bidirectional", False)),
                     default_value=float(ch_data.get("default_value", 0.0)),
                     output_setpoint=float(ch_data.get("output_setpoint", 0.0)),
                     # Legacy limits (for backward compatibility)
@@ -8737,6 +8738,7 @@ Unit conversions:
                 modbus_register_count=int(ch_data["modbus_register_count"]) if ch_data.get("modbus_register_count") is not None else None,
                 modbus_register_index=int(ch_data.get("modbus_register_index", 0)),
                 modbus_write_mode=ch_data.get("modbus_write_mode", ""),
+                bidirectional=bool(ch_data.get("bidirectional", False)),
                 low_limit=float(ch_data["low_limit"]) if ch_data.get("low_limit") is not None else None,
                 high_limit=float(ch_data["high_limit"]) if ch_data.get("high_limit") is not None else None,
                 low_warning=float(ch_data["low_warning"]) if ch_data.get("low_warning") is not None else None,
@@ -14067,6 +14069,32 @@ Unit conversions:
                 if '/' in channel.physical_channel:
                     channel.module = channel.physical_channel.split('/')[0]
 
+        # Direction of a bidirectional DIO line (NI 9401/9402/9403). This is the
+        # ONLY channel_type change permitted via update — every other type is
+        # fixed by the hardware. Structural, so the acquiring guard above already
+        # blocks it during acquisition; the task rebuild happens on next start
+        # (channel_type is in _HARDWARE_AFFECTING_FIELDS below).
+        if 'channel_type' in config_data:
+            requested_type = config_data['channel_type']
+            if requested_type != channel.channel_type.value:
+                dio_types = (ChannelType.DIGITAL_INPUT.value, ChannelType.DIGITAL_OUTPUT.value)
+                if not getattr(channel, 'bidirectional', False):
+                    self._publish_config_response(
+                        False, f"Channel type of {channel_name} is fixed by its hardware")
+                    return
+                if requested_type not in dio_types:
+                    self._publish_config_response(
+                        False, f"Bidirectional line {channel_name} can only be digital_input or digital_output")
+                    return
+                channel.channel_type = ChannelType(requested_type)
+                # Reset the cached value to the new direction's rest state so a
+                # stale input reading isn't treated as an output command.
+                if channel.channel_type == ChannelType.DIGITAL_OUTPUT:
+                    self.channel_values[channel_name] = channel.default_state
+                else:
+                    self.channel_values[channel_name] = 0.0
+                logger.info(f"Channel {channel_name}: direction set to {requested_type}")
+
         # Update allowed fields (check both payload and config_data for backwards compatibility)
         if 'description' in config_data:
             channel.description = config_data['description']
@@ -14620,6 +14648,7 @@ Unit conversions:
                 modbus_write_mode=config_data.get('modbus_write_mode', ''),
                 invert=bool(config_data.get('invert', False)),
                 default_state=bool(config_data.get('default_state', False)),
+                bidirectional=bool(config_data.get('bidirectional', False)),
                 default_value=float(config_data.get('default_value', 0.0)),
                 output_setpoint=float(config_data.get('output_setpoint', 0.0)),
                 low_limit=float(config_data['low_limit']) if config_data.get('low_limit') is not None else None,
@@ -15003,6 +15032,7 @@ Unit conversions:
                     # Digital
                     invert=ch_config.get('invert', False),
                     default_state=ch_config.get('default_state', False),
+                    bidirectional=bool(ch_config.get('bidirectional', False)),
                     default_value=float(ch_config.get('default_value', 0.0)),
                     output_setpoint=float(ch_config.get('output_setpoint', 0.0)),
                     # Counter / frequency input
@@ -15902,6 +15932,7 @@ Unit conversions:
                     "invert": ch.invert,
                     "default_state": ch.default_state,
                     "default_value": ch.default_value,
+                    "bidirectional": getattr(ch, 'bidirectional', False),
                     "output_setpoint": getattr(ch, 'output_setpoint', 0.0),
                     # Safety
                     "safety_action": ch.safety_action,
@@ -16263,6 +16294,7 @@ Unit conversions:
                 "modbus_register_count": channel.modbus_register_count,
                 "modbus_register_index": channel.modbus_register_index,
                 "modbus_write_mode": getattr(channel, 'modbus_write_mode', ''),
+                "bidirectional": getattr(channel, 'bidirectional', False),
                 "source_node_id": channel.source_node_id,
                 "safety_can_run_locally": channel.safety_can_run_locally
             }
