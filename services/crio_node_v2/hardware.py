@@ -517,6 +517,12 @@ class NIDAQmxHardware(HardwareInterface):
         not the config file. If Mod6 is an NI 9265 (current output), we use
         current_output regardless of what the config says.
         """
+        # Rebuilt from scratch each call: modules can be missing from the device
+        # list when the node starts at boot (seen on cRIO-9054: only the
+        # chassis was listed), so _create_tasks re-runs this.
+        self._detected_module_types.clear()
+        self._detected_product_types.clear()
+        self._channel_hw_limits.clear()
         try:
             system = nidaqmx.system.System.local()
             for device in system.devices:
@@ -982,6 +988,24 @@ class NIDAQmxHardware(HardwareInterface):
         self._ctr_in_tasks.clear()
         self._ctr_out_tasks.clear()
         self._task_errors.clear()
+
+        # Re-detect modules before building tasks. Detection in __init__ can
+        # run before DAQmx has enumerated the C-series modules (node started
+        # at boot), which left every module undetected for the life of the
+        # process — e.g. the NI 9208 then got DIFF instead of RSE (-200077)
+        # and its whole task failed. Listing devices is read-only.
+        self._detect_module_types()
+        config_modules = {ch.physical_channel.split('/')[0]
+                          for ch in self.config.channels.values()
+                          if '/' in ch.physical_channel}
+        missing = sorted(config_modules - set(self._detected_module_types))
+        if missing:
+            logger.error(
+                f"[HW DETECT] Modules in config not found by DAQmx: {missing} "
+                f"(detected: {sorted(self._detected_module_types)}) — using config "
+                f"channel types for them; module-specific settings (e.g. RSE for "
+                f"current-input modules) cannot be applied"
+            )
 
         # Group channels by module and type
         di_by_module: Dict[str, List[ChannelConfig]] = {}

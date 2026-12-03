@@ -65,6 +65,59 @@ def run_ssh(host: str, cmd: str, check: bool = True, timeout: int = 30) -> subpr
         print(f"  SSH error: {' '.join(stderr_lines)}")
     return result
 
+def ssh_key_works(host: str) -> bool:
+    """True if we can log in without a password (BatchMode forbids prompts)."""
+    try:
+        r = subprocess.run(
+            ['ssh', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no',
+             '-o', 'BatchMode=yes', f'admin@{host}', 'echo OK'],
+            capture_output=True, text=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0 and 'OK' in r.stdout
+
+def setup_ssh_key(host: str) -> bool:
+    """One-time: create a local ed25519 key if none exists and append it to
+    admin's authorized_keys on the cRIO. Asks for the cRIO password once."""
+    ssh_dir = os.path.join(os.path.expanduser('~'), '.ssh')
+    pub_path = None
+    for name in ('id_ed25519', 'id_rsa', 'id_ecdsa'):
+        if os.path.exists(os.path.join(ssh_dir, name + '.pub')):
+            pub_path = os.path.join(ssh_dir, name + '.pub')
+            break
+    if pub_path is None:
+        os.makedirs(ssh_dir, exist_ok=True)
+        key_path = os.path.join(ssh_dir, 'id_ed25519')
+        print(f"  Creating SSH key {key_path} (no passphrase)...")
+        r = subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-q',
+                            '-C', 'iccsflux-deploy', '-f', key_path])
+        if r.returncode != 0:
+            print("  Key generation failed; continuing with password login.")
+            return False
+        pub_path = key_path + '.pub'
+
+    with open(pub_path, 'r') as f:
+        pubkey = f.read().strip()
+
+    print(f"  Installing {os.path.basename(pub_path)} on {host} — enter the cRIO admin password:")
+    # Idempotent append; stdin carries the key, the password prompt goes to
+    # the console. sshd StrictModes rejects group/world-writable dirs.
+    remote = ("umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
+              "key=$(cat) && (grep -qxF \"$key\" ~/.ssh/authorized_keys || "
+              "echo \"$key\" >> ~/.ssh/authorized_keys) && "
+              "chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && chmod go-w ~")
+    r = subprocess.run(
+        ['ssh', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no',
+         f'admin@{host}', remote],
+        input=pubkey + '\n', text=True, timeout=120
+    )
+    if r.returncode == 0 and ssh_key_works(host):
+        print("  Key login works — no more password prompts for this cRIO.")
+        return True
+    print("  Key install did not take effect; continuing with password login.")
+    return False
+
 def run_scp(host: str, local_path: str, remote_path: str, timeout: int = 30):
     """Copy file to cRIO via SCP."""
     result = subprocess.run(
@@ -132,19 +185,20 @@ def main():
 
     # ── [1/8] SSH connectivity ────────────────────────────────────────────
     print("\n[1/8] Checking SSH connection...")
+    if sys.stdin.isatty() and not ssh_key_works(host):
+        # Without a key, every ssh/scp below prompts for the password
+        # (dozens of times). Offer a one-time key install instead.
+        print("  SSH key login is not set up for this cRIO (each step would ask for the password).")
+        answer = input("  Set up key login now? You'll enter the password once. [Y/n] ").strip().lower()
+        if answer in ('', 'y', 'yes'):
+            setup_ssh_key(host)
     result = run_ssh(host, "echo OK", check=False, timeout=10)
     if result.returncode != 0 or 'OK' not in result.stdout:
         print(f"FATAL: SSH connection to {host} failed!")
         sys.exit(1)
     print("  Connected.")
-
-    key_check = subprocess.run(
-        ['ssh', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no',
-         '-o', 'BatchMode=yes', f'admin@{host}', 'echo OK'],
-        capture_output=True, text=True, timeout=10
-    )
-    if key_check.returncode != 0 or 'OK' not in key_check.stdout:
-        print("  \u26a0 SSH password authentication detected. For Security Compliance compliance,")
+    if not ssh_key_works(host):
+        print("  \u26a0 SSH password authentication in use. For Security Compliance compliance,")
         print("    configure SSH key-based authentication and disable password auth on the cRIO.")
 
     # ── [2/8] SAFETY: Stop ALL cRIO processes ─────────────────────────────
