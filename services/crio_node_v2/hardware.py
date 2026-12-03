@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Tuple
 from abc import ABC, abstractmethod
 
-from .channel_types import ChannelType, get_module_channel_type, get_module_hardware_limits, get_combo_channel_type
+from .channel_types import (ChannelType, get_module_channel_type, get_module_hardware_limits,
+                            get_combo_channel_type, get_digital_line_type)
 from .config import ChannelConfig, apply_scaling
 
 def _get_physical_channel_index(physical_channel: str) -> int:
@@ -56,6 +57,10 @@ _DIFFERENTIAL_ONLY_TYPES = {
     'resistance', 'resistance_input',
     'iepe', 'iepe_input',
 }
+
+# Current-input modules where DAQmx only accepts RSE (DIFF fails at channel
+# creation). Keep in sync with services/daq_service/terminal_config.py.
+_CURRENT_INPUT_RSE_MODULES = {'9203', '9207', '9208', '9227', '9246', '9247', '9253'}
 
 def _resolve_terminal_config(channel_type: str, requested: str):
     """Map a terminal_config string to nidaqmx constant, coercing to a valid
@@ -115,6 +120,7 @@ class _ReaderStats:
     """Per-module reader timing statistics."""
     read_count: int = 0
     error_count: int = 0
+    consecutive_errors: int = 0  # current failure streak (0 = last read OK)
     last_read_ms: float = 0.0
     total_read_ms: float = 0.0  # for computing avg
 
@@ -126,6 +132,7 @@ class _ReaderStats:
         return {
             'read_count': self.read_count,
             'error_count': self.error_count,
+            'consecutive_errors': self.consecutive_errors,
             'last_read_ms': round(self.last_read_ms, 2),
             'avg_read_ms': round(self.avg_read_ms, 2),
         }
@@ -213,6 +220,7 @@ class _ReaderThread:
                 self._stats.last_read_ms = elapsed_ms
                 self._stats.total_read_ms += elapsed_ms
                 consecutive_errors = 0  # reset on success
+                self._stats.consecutive_errors = 0
                 self._nan_applied = False  # reset NaN flag on successful read
 
                 if not first_read_logged:
@@ -223,6 +231,7 @@ class _ReaderThread:
             except Exception as e:
                 self._stats.error_count += 1
                 consecutive_errors += 1
+                self._stats.consecutive_errors = consecutive_errors
                 # Throttle error logging: log first error, then every 10s
                 now = time.monotonic()
                 if consecutive_errors == 1 or (now - last_error_log_time) > 10.0:
@@ -465,6 +474,9 @@ class NIDAQmxHardware(HardwareInterface):
 
         # Channels that failed during task creation
         self._failed_channels: set = set()
+        # task_key -> error text for module tasks that could not be created.
+        # Reported in status so a dead module is visible, not silently skipped.
+        self._task_errors: Dict[str, str] = {}
 
         # Momentary pulse timers (for relay auto-revert)
         self._momentary_timers: Dict[str, threading.Timer] = {}
@@ -545,6 +557,19 @@ class NIDAQmxHardware(HardwareInterface):
             # Check if this is a combo module where type depends on channel index
             product_type = self._detected_product_types.get(module, '')
             if product_type:
+                # DI+DO / bidirectional digital modules (NI 9375 port0=DI,
+                # port1=DO; NI 9401/9402/9403 per-line from config). Without
+                # this the module-wide DIGITAL_INPUT default put 9375 output
+                # lines into the DI task (-200647 on every read, no DO task).
+                line_type = get_digital_line_type(product_type, ch.physical_channel, ch.channel_type)
+                if line_type is not None:
+                    if line_type.value != ch.channel_type:
+                        logger.warning(
+                            f"[HW OVERRIDE] {ch.name}: config says '{ch.channel_type}' "
+                            f"but {product_type} {ch.physical_channel} is '{line_type.value}' - using hardware type"
+                        )
+                    return line_type.value
+
                 ch_index = _get_physical_channel_index(ch.physical_channel)
                 combo_type = get_combo_channel_type(product_type, ch_index)
                 if combo_type is not None:
@@ -956,6 +981,7 @@ class NIDAQmxHardware(HardwareInterface):
                 pass
         self._ctr_in_tasks.clear()
         self._ctr_out_tasks.clear()
+        self._task_errors.clear()
 
         # Group channels by module and type
         di_by_module: Dict[str, List[ChannelConfig]] = {}
@@ -1065,6 +1091,7 @@ class NIDAQmxHardware(HardwareInterface):
                 logger.debug(f"Created DI task {task_key} with {len(sorted_channels)} channels: {self._di_channels[task_key]}")
             except Exception as e:
                 logger.error(f"[TASK] Failed to create DI task {task_key}: {e} — skipping module {module}")
+                self._task_errors[task_key] = str(e)
                 try:
                     task.close()
                 except Exception:
@@ -1078,6 +1105,7 @@ class NIDAQmxHardware(HardwareInterface):
                 self._create_ai_task(module, channels)
             except Exception as e:
                 logger.error(f"[TASK] Failed to create AI task {task_key}: {e} — skipping module {module}")
+                self._task_errors[task_key] = str(e)
 
         # Create output and counter tasks (also isolated per-module)
         self._create_output_and_counter_tasks(
@@ -1141,12 +1169,22 @@ class NIDAQmxHardware(HardwareInterface):
                         cjc_val=cjc_val
                     )
                 elif actual_type == 'current_input':
-                    # Current input (e.g., NI 9203, 9207, 9208) - typically ±20mA
-                    # MUST use DIFFERENTIAL — DEFAULT/RSE causes wrong readings
-                    # (ADC reads shunt voltage instead of current).
+                    # Current input (e.g., NI 9203, 9207, 9208) - typically ±20mA.
+                    # These modules measure through a built-in shunt and DAQmx
+                    # REQUIRES RSE for them — DIFF is rejected at channel creation
+                    # ("Requested value is not a supported value for this
+                    # property"), which killed the whole AI task for the module.
+                    # Mirrors services/daq_service/terminal_config.py
+                    # (_CURRENT_INPUT_RSE_MODULES).
                     max_current = ch.current_range_ma / 1000.0  # Convert mA to A
-                    term_config = _resolve_terminal_config('current_input', getattr(ch, 'terminal_config', 'differential'))
-                    logger.info(f"Creating current input channel: {ch.name} ({full_path}) range=±{ch.current_range_ma}mA term=DIFF")
+                    mod_digits = ''.join(c for c in self._detected_product_types.get(module, '') if c.isdigit())
+                    if mod_digits in _CURRENT_INPUT_RSE_MODULES:
+                        term_config = nidaqmx.constants.TerminalConfiguration.RSE
+                        term_label = 'RSE'
+                    else:
+                        term_config = _resolve_terminal_config('current_input', getattr(ch, 'terminal_config', 'differential'))
+                        term_label = getattr(term_config, 'name', str(term_config))
+                    logger.info(f"Creating current input channel: {ch.name} ({full_path}) range=±{ch.current_range_ma}mA term={term_label}")
                     task.ai_channels.add_ai_current_chan(
                         full_path,
                         min_val=-max_current,
@@ -1501,6 +1539,19 @@ class NIDAQmxHardware(HardwareInterface):
     def get_reader_stats(self) -> Dict[str, dict]:
         """Return per-module reader timing statistics."""
         return {reader.name: reader.get_stats() for reader in self._reader_threads}
+
+    def get_health_problems(self) -> Dict[str, str]:
+        """Module tasks that failed to create, plus readers in a persistent
+        failure streak (same threshold that NaNs their values). Empty = healthy."""
+        problems = dict(self._task_errors)
+        for name, stats in self.get_reader_stats().items():
+            streak = stats.get('consecutive_errors', 0)
+            if streak >= _ReaderThread.ERRORS_BEFORE_NAN:
+                problems[name] = f"read failing ({streak} consecutive errors)"
+        return problems
+
+    def is_healthy(self) -> bool:
+        return not self.get_health_problems()
 
     def _validate_output_value(self, channel: str, value: float, ch_config) -> tuple:
         """Validate and clamp output value to safe range. Returns (valid, clamped_value, reason)."""

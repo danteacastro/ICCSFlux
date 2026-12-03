@@ -248,6 +248,34 @@ def get_combo_channel_type(model_number: str, channel_index: int) -> Optional[Ch
         return alt_type
     return None
 
+# Digital modules whose per-line direction is NOT a single module-wide type
+# (MODULE_TYPE_MAP lists them as DIGITAL_INPUT only as a module-level default).
+#   Fixed split: direction is set by the hardware, per port.
+#     NI 9375: port0 = 16 DI, port1 = 16 DO.
+#   Bidirectional: direction is chosen per line by the user (config).
+FIXED_DIO_PORT_MAP: Dict[str, Dict[int, ChannelType]] = {
+    '9375': {0: ChannelType.DIGITAL_INPUT, 1: ChannelType.DIGITAL_OUTPUT},
+}
+BIDIRECTIONAL_DIO_MODULES = {'9401', '9402', '9403'}
+
+def get_digital_line_type(model_number: str, physical_channel: str,
+                          config_type: str) -> Optional[ChannelType]:
+    """Direction of one line on a DI+DO or bidirectional digital module.
+
+    Returns None when the module isn't one of these (caller falls back to the
+    module-wide type), or when it can't be determined.
+    """
+    import re
+    clean_number = ''.join(c for c in model_number if c.isdigit())
+    port_map = FIXED_DIO_PORT_MAP.get(clean_number)
+    if port_map is not None:
+        m = re.search(r'port(\d+)', physical_channel or '')
+        return port_map.get(int(m.group(1))) if m else None
+    if clean_number in BIDIRECTIONAL_DIO_MODULES:
+        if config_type in (ChannelType.DIGITAL_INPUT.value, ChannelType.DIGITAL_OUTPUT.value):
+            return ChannelType(config_type)
+    return None
+
 # Relay module subtype metadata (for informational use — these remain DIGITAL_OUTPUT in DAQmx)
 RELAY_MODULES: Dict[str, str] = {
     '9481': 'spst',   # 4-Ch SPST (Single Pole Single Throw) Relay

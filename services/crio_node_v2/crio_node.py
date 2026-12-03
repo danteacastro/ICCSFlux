@@ -1812,6 +1812,19 @@ class CRIONodeV2:
             'type': ch_type
         })
 
+    def _hardware_health(self) -> Dict[str, Any]:
+        """Real hardware health for the status payload. Previously this read
+        attributes that didn't exist, so it always reported healthy/0 errors —
+        even with a module task that failed to create or a reader failing on
+        every read."""
+        get_problems = getattr(self.hardware, 'get_health_problems', None)
+        problems = get_problems() if callable(get_problems) else {}
+        return {
+            'healthy': not problems,
+            'error_count': len(problems),
+            'problems': problems,
+        }
+
     def _publish_status(self):
         """Publish system status."""
         # Cache modules, IP, and hardware fingerprint - they don't change at runtime
@@ -1846,10 +1859,7 @@ class CRIONodeV2:
             'scan_rate_hz': self.config.scan_rate_hz,
             'publish_rate_hz': self.config.publish_rate_hz,
             'scan_timing': self._scan_timing.to_dict(),
-            'hardware_health': {
-                'healthy': self.hardware.is_healthy() if hasattr(self.hardware, 'is_healthy') else True,
-                'error_count': getattr(self.hardware, '_error_count', 0),
-            },
+            'hardware_health': self._hardware_health(),
             'reader_stats': self.hardware.get_reader_stats(),
             'di_poll_rate_hz': self.config.di_poll_rate_hz,
             'rt_hardening': {
