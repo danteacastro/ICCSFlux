@@ -427,6 +427,14 @@ class DAQService:
         # Global fallback limiter for any topic not matching a specific prefix
         self._global_rate_limiter = TokenBucketRateLimiter(rate=20.0, capacity=40.0)
 
+        # Bulk channel commands (config/channel/bulk-delete, bulk-update) run the
+        # single-channel handlers in "batch mode": their per-channel
+        # config/response messages are collected here instead of published, and
+        # the channel-config broadcast is deferred to one publish at the end.
+        # None = not in a batch. Only touched from the command-processing thread.
+        self._channel_batch_results: Optional[List[Tuple[bool, str]]] = None
+        self._channel_batch_config_dirty = False
+
         # Service start time for uptime tracking
         self._start_time: Optional[datetime] = None
 
@@ -4060,6 +4068,8 @@ Unit conversions:
             client.subscribe(f"{base}/config/channel/create")
             client.subscribe(f"{base}/config/channel/delete")
             client.subscribe(f"{base}/config/channel/bulk-create")
+            client.subscribe(f"{base}/config/channel/bulk-delete")
+            client.subscribe(f"{base}/config/channel/bulk-update")
 
             # Subscribe to schedule topics
             client.subscribe(f"{base}/schedule/set")
@@ -4476,6 +4486,13 @@ Unit conversions:
                     if now - last_warn > 5.0:
                         logger.warning(f"[RATE LIMIT] {prefix} commands rate-limited (>{limiter.rate}/s)")
                         self._rate_limit_warn_times[prefix] = now
+                        # Tell the operator — a dropped config command used to
+                        # vanish silently (batch delete "worked", rows came back).
+                        if prefix == 'config':
+                            self._publish_config_response(
+                                False,
+                                f"Too many configuration commands at once — some were IGNORED "
+                                f"(limit {limiter.rate:g}/s). Refresh and check the channel list.")
                     return
                 break
         if not matched and not self._global_rate_limiter.allow():
@@ -4573,6 +4590,8 @@ Unit conversions:
         'config/channel/create': Permission.MODIFY_CHANNELS,
         'config/channel/delete': Permission.MODIFY_CHANNELS,
         'config/channel/bulk-create': Permission.MODIFY_CHANNELS,
+        'config/channel/bulk-delete': Permission.MODIFY_CHANNELS,
+        'config/channel/bulk-update': Permission.MODIFY_CHANNELS,
         # Discovery (Operator+)
         'discovery/scan': Permission.MODIFY_CHANNELS,
         # Output control (Operator+)
@@ -4882,6 +4901,10 @@ Unit conversions:
             self._handle_channel_delete(payload)
         elif topic == f"{base}/config/channel/bulk-create":
             self._handle_channel_bulk_create(payload)
+        elif topic == f"{base}/config/channel/bulk-delete":
+            self._handle_channel_bulk_delete(payload)
+        elif topic == f"{base}/config/channel/bulk-update":
+            self._handle_channel_bulk_update(payload)
 
         # === CRIO NODE MANAGEMENT ===
         elif topic == f"{base}/crio/push-config":
@@ -14878,6 +14901,112 @@ Unit conversions:
                 self._stale_warn_times.pop(key, None)
             logger.info(f"Cleaned up {len(stale_keys)} stale channel values")
 
+    def _run_channel_batch(self, items: List[Tuple[str, Any]], handler) -> Tuple[List[str], List[Dict[str, str]]]:
+        """Run a single-channel handler for each (channel_name, payload) item in
+        batch mode. Returns (succeeded_names, [{"name", "error"}]).
+
+        One MQTT command → many channel operations, so a batch of N is not cut
+        to the 'config' rate-limiter's burst size (5) the way N separate
+        commands were. Per-item results come from the handler's own
+        _publish_config_response calls (collected, not published).
+        """
+        succeeded: List[str] = []
+        failed: List[Dict[str, str]] = []
+        self._channel_batch_results = []
+        self._channel_batch_config_dirty = False
+        try:
+            for name, item_payload in items:
+                before = len(self._channel_batch_results)
+                try:
+                    handler(item_payload)
+                except Exception as e:
+                    logger.error(f"Batch operation failed for {name}: {e}", exc_info=True)
+                    failed.append({"name": name, "error": str(e)})
+                    continue
+                results = self._channel_batch_results[before:]
+                if not results:
+                    # Handler returned without a verdict (e.g. delete needing a
+                    # dependency confirmation). Treat as not done.
+                    failed.append({"name": name, "error": "No result (needs confirmation?)"})
+                elif all(ok for ok, _ in results):
+                    succeeded.append(name)
+                else:
+                    failed.append({"name": name,
+                                   "error": "; ".join(msg for ok, msg in results if not ok)})
+        finally:
+            config_dirty = self._channel_batch_config_dirty
+            self._channel_batch_results = None
+            self._channel_batch_config_dirty = False
+        if config_dirty:
+            self._publish_channel_config()
+        return succeeded, failed
+
+    def _publish_channel_batch_response(self, op: str, succeeded: List[str],
+                                        failed: List[Dict[str, str]], done_word: str):
+        """One summary reply for a bulk channel command, on config/response
+        (shown by the config page) with per-channel detail."""
+        total = len(succeeded) + len(failed)
+        msg = f"{done_word} {len(succeeded)} of {total} channel(s)"
+        if failed:
+            msg += f"; {len(failed)} failed: " + "; ".join(
+                f"{f['name']}: {f['error']}" for f in failed[:3]) + ("; …" if len(failed) > 3 else "")
+        logger.info(f"Bulk {op}: {msg}")
+        if not self.mqtt_client:
+            return
+        self.mqtt_client.publish(
+            f"{self.get_topic_base()}/config/response",
+            json.dumps({
+                "success": not failed,
+                "message": msg,
+                "bulk_op": op,
+                "succeeded": succeeded,
+                "failed": failed,
+                "timestamp": datetime.now().isoformat(),
+            }),
+            qos=1
+        )
+
+    def _handle_channel_bulk_delete(self, payload: Any):
+        """Delete many channels in ONE command: {"channels": [names], "force": bool}.
+
+        Batch delete used to send one config/channel/delete per row; the
+        'config' rate limiter (burst 5, 2/s) silently dropped everything past
+        the 5th, so the rest reappeared on refresh.
+        """
+        if not isinstance(payload, dict) or not isinstance(payload.get('channels'), list):
+            self._publish_config_response(False, "Invalid payload: expected {channels: [...]}")
+            return
+        if not self.authenticated or not self._has_permission(Permission.MODIFY_CHANNELS):
+            self._publish_config_response(False, "Permission denied")
+            return
+        if self.acquiring:
+            self._publish_config_response(False, "Stop acquisition before deleting channels")
+            return
+        force = bool(payload.get('force', False))
+        names = [n for n in payload['channels'] if isinstance(n, str) and n]
+        succeeded, failed = self._run_channel_batch(
+            [(n, {'channel': n, 'force': force}) for n in names],
+            self._handle_channel_delete)
+        self._publish_channel_batch_response('delete', succeeded, failed, 'Deleted')
+
+    def _handle_channel_bulk_update(self, payload: Any):
+        """Update many channels in ONE command:
+        {"updates": [{"channel": name, "config": {...}}, ...]}.
+        Used by batch enable/disable (previously one command per row, which
+        hit the same rate-limit drop as batch delete)."""
+        if not isinstance(payload, dict) or not isinstance(payload.get('updates'), list):
+            self._publish_config_response(False, "Invalid payload: expected {updates: [...]}")
+            return
+        if not self.authenticated or not self._has_permission(Permission.MODIFY_CHANNELS):
+            self._publish_config_response(False, "Permission denied")
+            return
+        items = []
+        for u in payload['updates']:
+            if isinstance(u, dict) and isinstance(u.get('channel'), str) and isinstance(u.get('config'), dict):
+                items.append((u['channel'], {'channel': u['channel'], 'config': u['config']}))
+        succeeded, failed = self._run_channel_batch(items, self._handle_channel_update)
+        self._publish_channel_batch_response('update', succeeded, failed, 'Updated')
+
     def _handle_channel_bulk_create(self, payload: Any):
         """Create multiple channels at once (from discovery)"""
         if self.acquiring:
@@ -14905,6 +15034,22 @@ Unit conversions:
 
             if channel_name in self.config.channels:
                 failed.append({"name": channel_name, "error": "Already exists"})
+                continue
+
+            # Same physical-line guard as single create: never put two tags on
+            # one physical channel of the same node (e.g. a DI and a DO both on
+            # Mod2/port1/line3 — two writers on one output wire). The dashboard
+            # filters used lines too, but only from ITS view of the channel
+            # list, which can lag the backend. Node id is derived exactly as
+            # it is for the stored channel below.
+            _phys = ch_config.get('physical_channel', '')
+            _src = ch_config.get('source_type', 'local')
+            _node = (ch_config.get('node_id') or ch_config.get('source_node_id', '')) \
+                if _src in ('crio', 'opto22') else ''
+            _owner = self._check_physical_channel_collision(_phys, _node)
+            if _owner:
+                failed.append({"name": channel_name,
+                               "error": f"Physical channel '{_phys}' is already used by tag '{_owner}'"})
                 continue
 
             try:
@@ -15853,17 +15998,31 @@ Unit conversions:
         )
 
     def _publish_config_response(self, success: bool, message: str):
-        """Publish config operation response"""
-        base = self.get_topic_base()
+        """Publish config operation response ({success, message}).
 
-        self.mqtt_client.publish(
-            f"{base}/config/response",
-            json.dumps({
-                "success": success,
-                "message": message,
-                "timestamp": datetime.now().isoformat()
-            })
-        )
+        NOTE: this class previously defined a second _publish_config_response
+        with a (request_type, success, ...) signature further down. Python kept
+        the later one, so every (success, message) call published
+        {"request_type": <bool>, "success": <message text>} — the dashboard
+        never saw a real success/error, and config failures were silent.
+        """
+        if self._channel_batch_results is not None:
+            self._channel_batch_results.append((success, message))
+            return
+        if not self.mqtt_client:
+            return
+        try:
+            self.mqtt_client.publish(
+                f"{self.get_topic_base()}/config/response",
+                json.dumps({
+                    "success": success,
+                    "message": message,
+                    "timestamp": datetime.now().isoformat()
+                }),
+                qos=1
+            )
+        except Exception as e:
+            logger.error(f"Error publishing config response: {e}")
 
     def _config_to_dict(self) -> dict:
         """Convert current config to dictionary"""
@@ -16160,6 +16319,9 @@ Unit conversions:
 
     def _publish_channel_config(self):
         """Publish channel configuration for Node-RED to discover"""
+        if self._channel_batch_results is not None:
+            self._channel_batch_config_dirty = True  # published once at batch end
+            return
         base = self.get_topic_base()
 
         config_data = {
@@ -16801,38 +16963,6 @@ Unit conversions:
 
         except Exception as e:
             logger.error(f"Error publishing session status: {e}")
-
-    def _publish_config_response(self, request_type: str, success: bool,
-                                   data: Optional[Dict] = None, error: Optional[str] = None):
-        """
-        Publish config operation response.
-
-        This matches the cRIO/Opto22 config/response topic for frontend compatibility.
-        """
-        if not self.mqtt_client:
-            return
-
-        try:
-            base = self.get_topic_base()
-            payload = {
-                'request_type': request_type,
-                'success': success,
-                'timestamp': datetime.now().isoformat()
-            }
-
-            if data:
-                payload['data'] = data
-            if error:
-                payload['error'] = error
-
-            self.mqtt_client.publish(
-                f"{base}/config/response",
-                json.dumps(payload),
-                qos=1
-            )
-
-        except Exception as e:
-            logger.error(f"Error publishing config response: {e}")
 
     def _publish_alarm(self, source: str, message: str):
         """Publish an alarm with QoS 1 for reliable delivery"""

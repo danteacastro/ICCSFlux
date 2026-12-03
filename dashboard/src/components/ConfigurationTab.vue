@@ -1406,12 +1406,30 @@ function deleteSelectedChannels() {
   // Capture and clear selection immediately to prevent re-entrancy
   selectedTableChannels.value.clear()
 
-  // skipConfirm — the user already confirmed the whole batch (including the
-  // reference cleanup) above; don't re-prompt per channel.
-  channelsToDelete.forEach(name => {
-    deleteChannel(name, undefined, { skipConfirm: true })
+  // ONE bulk command. Per-row deletes hit the backend's config rate limiter
+  // (burst 5): rows past the 5th were dropped server-side while the table hid
+  // them optimistically, so they "came back" on refresh. No optimistic removal
+  // here — each row disappears when the backend confirms it
+  // (config/channel/deleted), so anything that failed stays visible. The
+  // backend's summary reply (shown by handleConfigUpdateResponse) reports
+  // what was deleted and why anything wasn't.
+  const unsubscribe = mqtt.onConfigUpdate((result: any) => {
+    if (result?.bulk_op !== 'delete') return
+    unsubscribe()
+    const deleted: string[] = result.succeeded || []
+    for (const name of deleted) {
+      // Cascade cleanup (widgets/scripts/alarms) only for channels that are
+      // actually gone.
+      cascadeChannelDelete(name)
+      if (selectedChannel.value === name) closeConfigPanel()
+      delete channelEnabled.value[name]
+    }
+    if (deleted.length) markDirty()
   })
-  showFeedback('success', `Deleted ${count} channel(s)`)
+  setTimeout(() => unsubscribe(), 30000)
+
+  mqtt.bulkDeleteChannels(channelsToDelete, true)
+  showFeedback('info', `Deleting ${count} channel(s)...`)
 }
 
 // Batch enable/disable selected channels
@@ -1419,20 +1437,35 @@ function toggleSelectedChannelsEnabled(enable: boolean) {
   const count = selectedTableChannels.value.size
   if (count === 0) return
 
-  selectedTableChannels.value.forEach(name => {
+  const names = Array.from(selectedTableChannels.value)
+  names.forEach(name => {
     channelEnabled.value[name] = enable
-    // Mirror into the store and persist to the backend, matching the
-    // single-channel toggle — otherwise batch changes never reach the store
-    // and are lost on project save.
+    // Mirror into the store, matching the single-channel toggle — otherwise
+    // batch changes never reach the store and are lost on project save.
     store.setChannelEnabled(name, enable)
-    if (mqtt.connected.value) {
-      mqtt.updateChannelConfig(name, { enabled: enable })
-    }
   })
-  if (mqtt.connected.value) markDirty()
 
   const action = enable ? 'enabled' : 'disabled'
-  showFeedback('success', `${count} channel(s) ${action}`)
+  if (!mqtt.connected.value) {
+    showFeedback('success', `${count} channel(s) ${action}`)
+    return
+  }
+
+  // ONE bulk command (per-row updates past the 5th were rate-limited away).
+  // Roll back the local toggle for any channel the backend refused; the
+  // summary reply itself is shown by handleConfigUpdateResponse.
+  const unsubscribe = mqtt.onConfigUpdate((result: any) => {
+    if (result?.bulk_op !== 'update') return
+    unsubscribe()
+    for (const f of (result.failed || []) as Array<{ name: string }>) {
+      channelEnabled.value[f.name] = !enable
+      store.setChannelEnabled(f.name, !enable)
+    }
+  })
+  setTimeout(() => unsubscribe(), 30000)
+
+  mqtt.bulkUpdateChannels(names.map(name => ({ channel: name, config: { enabled: enable } })))
+  markDirty()
 }
 
 // Project Manager State
@@ -3699,8 +3732,19 @@ function addSelectedChannels() {
   }
 
   // Get starting tag number
+  // Allocate tag_N names that skip every existing tag. getNextTagNumber()
+  // returns the FIRST gap; counting up from it blindly walked into existing
+  // tags (e.g. free tag_8-9, taken tag_10-17), and the backend rejected those
+  // with "Already exists" — only part of the selection got created.
+  const takenTags = new Set(Object.keys(store.channels))
   let tagNum = getNextTagNumber()
-  const startTagNum = tagNum
+  const nextFreeTagName = (): string => {
+    while (takenTags.has(`tag_${tagNum}`)) tagNum++
+    const name = `tag_${tagNum}`
+    takenTags.add(name)
+    tagNum++
+    return name
+  }
 
   // Build channel configs for bulk create
   const channelsToCreate: any[] = []
@@ -3718,8 +3762,7 @@ function addSelectedChannels() {
       seenBidirectional.add(key)
     }
 
-    const tagName = `tag_${tagNum}`
-    tagNum++
+    const tagName = nextFreeTagName()
 
     // STRICT module-based type lookup (authoritative source)
     // Use NI_MODULE_TYPES mapping to determine channel type from module product type
@@ -3790,12 +3833,24 @@ function addSelectedChannels() {
   selectedDiscoveryChannels.value = []
   closeDiscoveryPanel()
 
-  // Listen for the bulk create response to clear the indicator
-  const unsubscribe = mqtt.onChannelCreated((created) => {
+  // Listen for the bulk create response. Report BOTH what was created and what
+  // the backend rejected (name clash, physical line already used by another
+  // tag, ...) — rejections used to be silent, so a partial import looked like
+  // a full one and the rejected lines' OLD channels were mistaken for new ones.
+  const unsubscribe = mqtt.onConfigUpdate((result: any) => {
+    if (!result || (!Array.isArray(result.created) && !Array.isArray(result.failed))) return
     isPopulating.value = false
-    showFeedback('success', `${created.length} channel(s) populated and ready`)
     unsubscribe()
-    markDirty()
+    const created: string[] = result.created || []
+    const failed: Array<{ name: string, error: string }> = result.failed || []
+    if (created.length) markDirty()
+    if (failed.length) {
+      console.warn('[Discovery import] rejected by backend:', failed)
+      const sample = failed.slice(0, 3).map(f => `${f.name}: ${f.error}`).join('; ')
+      showFeedback('error', `${created.length} channel(s) created, ${failed.length} rejected — ${sample}${failed.length > 3 ? '; …' : ''}`)
+    } else {
+      showFeedback('success', `${created.length} channel(s) populated and ready`)
+    }
   })
 
   // Safety timeout in case response never arrives
@@ -6242,8 +6297,6 @@ watch(
                   placeholder="tag_name"
                   :disabled="!canEdit"
                 />
-                <span v-if="config.source_type === 'crio'" class="source-badge crio" title="Remote cRIO node">cRIO</span>
-                <span v-else-if="config.source_type === 'opto22'" class="source-badge opto22" title="Remote Opto22 node">Opto22</span>
                 <!-- Invisible sizer: floors the TAG column at the full tag name so
                      the width:100% input can never shrink below the text. Column
                      stays user-resizable (drag wider), but drag stops at the name. -->
@@ -10597,28 +10650,6 @@ watch(
   cursor: not-allowed;
 }
 
-/* Source Badge - indicates which node a channel comes from */
-.source-badge {
-  margin-left: 6px;
-  padding: 1px 4px;
-  font-size: 0.6rem;
-  font-weight: 500;
-  border-radius: 3px;
-  text-transform: uppercase;
-  letter-spacing: 0.02em;
-}
-
-.source-badge.crio {
-  background: rgba(34, 197, 94, 0.2);
-  color: var(--color-success);
-  border: 1px solid rgba(34, 197, 94, 0.3);
-}
-
-.source-badge.opto22 {
-  background: rgba(251, 191, 36, 0.2);
-  color: var(--color-warning);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-}
 
 /* Type Badge */
 .type-badge {

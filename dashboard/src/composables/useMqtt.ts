@@ -2443,6 +2443,28 @@ export function useMqtt(prefix: string = 'nisystem') {
     console.debug('Bulk create sent:', channels.length, 'channels')
   }
 
+  // Bulk channel commands — ONE MQTT message for many channels. Sending one
+  // command per channel hits the backend's 'config' rate limiter (burst 5,
+  // 2/s): everything past the 5th was silently dropped. The backend replies
+  // once on config/response with {success, message, bulk_op, succeeded, failed}.
+  function bulkDeleteChannels(names: string[], force: boolean = true) {
+    if (!client.value || !connected.value) {
+      console.error('MQTT not connected')
+      return
+    }
+    sendLocalCommand('config/channel/bulk-delete', { channels: names, force })
+    console.debug('Bulk delete sent:', names.length, 'channels')
+  }
+
+  function bulkUpdateChannels(updates: Array<{ channel: string, config: Record<string, unknown> }>) {
+    if (!client.value || !connected.value) {
+      console.error('MQTT not connected')
+      return
+    }
+    sendLocalCommand('config/channel/bulk-update', { updates })
+    console.debug('Bulk update sent:', updates.length, 'channels')
+  }
+
   function onChannelDeleted(callback: (channelName: string) => void): () => void {
     channelDeletedCallbacks.push(callback)
     return () => {
@@ -2900,6 +2922,8 @@ export function useMqtt(prefix: string = 'nisystem') {
     deleteChannel,
     removeChannelLocal,
     bulkCreateChannels,
+    bulkDeleteChannels,
+    bulkUpdateChannels,
     onChannelDeleted,
     onChannelCreated,
 
