@@ -337,7 +337,7 @@ def main():
     # Also launch ntp_sync.py in background so the service re-syncs if nitsmd
     # drifts after deploy (runs once at each service restart).
     run_ssh(host,
-            f"nohup python3 {NISYSTEM_DIR}/ntp_sync.py >> /var/log/crio_node_v2.log 2>&1 &",
+            f"nohup python3 {NISYSTEM_DIR}/ntp_sync.py >> /var/log/crio_node_v2.console.log 2>&1 &",
             check=False)
     print(f"  NTP sync helper started in background.")
 

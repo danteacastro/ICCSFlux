@@ -10,22 +10,35 @@
 
 WORKDIR=/home/admin/nisystem
 PIDFILE=/var/run/crio_node.pid
+# Main log: written ONLY by Python's RotatingFileHandler (5 MB x 4 = 20 MB max).
 LOGFILE=/var/log/crio_node_v2.log
+# Console log: stdout/stderr of the node (crash tracebacks), ntp_sync output
+# and the restart messages below. Rotated here, before each (re)start.
+CONSOLE_LOG=/var/log/crio_node_v2.console.log
+CONSOLE_MAX_BYTES=1048576
 RESTART_DELAY=5
+
+rotate_console_log() {
+    if [ -f $CONSOLE_LOG ] && [ $(wc -c < $CONSOLE_LOG) -gt $CONSOLE_MAX_BYTES ]; then
+        mv -f $CONSOLE_LOG $CONSOLE_LOG.1
+    fi
+}
 
 # Wrapper that auto-restarts on crash (run_crio_v2.py loads mqtt_creds.json)
 run_with_restart() {
+    rotate_console_log
     # NTP sync runs in background — does not block node startup.
     # ntp_sync.py waits for the broker to be reachable then sets the clock.
     # Any failure is non-fatal; the node starts immediately regardless.
-    (python3 $WORKDIR/ntp_sync.py >> $LOGFILE 2>&1) &
+    (python3 $WORKDIR/ntp_sync.py >> $CONSOLE_LOG 2>&1) &
     while true; do
-        echo "$(date): Starting cRIO Node V2..." >> $LOGFILE
+        rotate_console_log
+        echo "$(date): Starting cRIO Node V2..." >> $CONSOLE_LOG
         cd $WORKDIR
         export MALLOC_CHECK_=0
-        python3 run_crio_v2.py >> $LOGFILE 2>&1
+        python3 run_crio_v2.py --log-file $LOGFILE >> $CONSOLE_LOG 2>&1
         EXIT_CODE=$?
-        echo "$(date): cRIO Node exited with code $EXIT_CODE, restarting in ${RESTART_DELAY}s..." >> $LOGFILE
+        echo "$(date): cRIO Node exited with code $EXIT_CODE, restarting in ${RESTART_DELAY}s..." >> $CONSOLE_LOG
         sleep $RESTART_DELAY
     done
 }

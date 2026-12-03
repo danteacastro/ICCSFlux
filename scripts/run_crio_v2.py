@@ -44,7 +44,13 @@ def setup_logging(level: str = 'INFO', log_file: str = None):
     log_level = getattr(logging, level.upper(), logging.INFO)
     fmt = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
-    handlers = [logging.StreamHandler(sys.stdout)]
+    # Echo to the console only when someone is watching (interactive run).
+    # As a service, stdout is redirected by crio_init_service.sh to a separate
+    # console log; echoing there too would duplicate every line into a file
+    # that never rotates (that is how crio_node_v2.log reached 19M+ lines).
+    handlers = []
+    if not log_file or sys.stdout.isatty():
+        handlers.append(logging.StreamHandler(sys.stdout))
 
     if log_file:
         rot = RotatingFileHandler(
@@ -97,15 +103,16 @@ def daemonize():
     with open('/dev/null', 'r') as devnull:
         os.dup2(devnull.fileno(), sys.stdin.fileno())
 
-    # Redirect stdout/stderr to log file
-    log_file = '/var/log/crio_node_v2.log'
+    # Redirect stdout/stderr (crash tracebacks, stray prints) to the console
+    # log — NOT the main log, which RotatingFileHandler owns and rotates.
+    log_file = '/var/log/crio_node_v2.console.log'
     try:
         with open(log_file, 'a+') as f:
             os.dup2(f.fileno(), sys.stdout.fileno())
             os.dup2(f.fileno(), sys.stderr.fileno())
     except Exception:
         # Fall back to home directory if /var/log isn't writable
-        log_file = '/home/admin/crio_node_v2.log'
+        log_file = '/home/admin/crio_node_v2.console.log'
         with open(log_file, 'a+') as f:
             os.dup2(f.fileno(), sys.stdout.fileno())
             os.dup2(f.fileno(), sys.stderr.fileno())
