@@ -229,6 +229,7 @@ vi.mock('../composables/useBackendScripts', () => {
   return {
     useBackendScripts: () => ({
       scripts: ref([]),
+      scriptsList: ref([]),
       exportScripts: vi.fn().mockResolvedValue([]),
       loadScripts: vi.fn()
     })
