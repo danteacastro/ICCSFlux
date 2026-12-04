@@ -5,9 +5,8 @@
  * Allows operators to input values for user variables (constants, manual values)
  * directly from the dashboard. Useful for script parameters, setpoints, etc.
  */
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { useMqtt } from '../composables/useMqtt'
-import { useDashboardStore } from '../stores/dashboard'
+import { ref, computed, onMounted } from 'vue'
+import { usePlayground } from '../composables/usePlayground'
 import type { WidgetStyle } from '../types'
 
 const props = defineProps<{
@@ -20,24 +19,13 @@ const props = defineProps<{
   style?: WidgetStyle
 }>()
 
-const mqtt = useMqtt('nisystem')
-const store = useDashboardStore()
+// Shared user-variable store: useMqtt feeds it from the backend's
+// variables/config + variables/values topics (same source as the Variables tab).
+const playground = usePlayground()
+const variables = computed(() => playground.variablesList.value)
 
-// Local state
-interface UserVariable {
-  id: string
-  name: string
-  displayName: string
-  variableType: string
-  value: number
-  units: string
-  description?: string
-}
-
-const variables = ref<UserVariable[]>([])
 const editingVar = ref<string | null>(null)
 const inputValues = ref<Record<string, string>>({})
-const isLoading = ref(false)
 
 const containerStyle = computed(() => {
   const s: Record<string, string> = {}
@@ -71,49 +59,9 @@ const displayVariables = computed(() => {
 
 const displayLabel = computed(() => props.label || 'Variables')
 
-// Subscribe to variable updates - track unsubscribe functions
-let unsubscribeConfig: (() => void) | null = null
-let unsubscribeValues: (() => void) | null = null
-
 onMounted(() => {
-  // Subscribe to variable config
-  unsubscribeConfig = mqtt.subscribe('nisystem/status/user_variables/config', (data: { variables?: UserVariable[] }) => {
-    if (data.variables) {
-      variables.value = data.variables
-      // Initialize input values
-      for (const v of data.variables) {
-        if (inputValues.value[v.id] === undefined) {
-          inputValues.value[v.id] = String(v.value)
-        }
-      }
-    }
-  })
-
-  // Subscribe to variable values
-  unsubscribeValues = mqtt.subscribe('nisystem/status/user_variables/values', (data: Record<string, number>) => {
-    for (const [id, value] of Object.entries(data)) {
-      const variable = variables.value.find(v => v.id === id)
-      if (variable) {
-        variable.value = value
-        // Update input if not currently editing
-        if (editingVar.value !== id) {
-          inputValues.value[id] = String(value)
-        }
-      }
-    }
-  })
-
-  // Request initial data
-  mqtt.sendCommand('variables/list', {})
-})
-
-onUnmounted(() => {
-  if (unsubscribeConfig) {
-    unsubscribeConfig()
-  }
-  if (unsubscribeValues) {
-    unsubscribeValues()
-  }
+  // Config/values topics are retained, but ask anyway in case the store is empty
+  if (variables.value.length === 0) playground.refreshVariables()
 })
 
 function startEdit(varId: string) {
@@ -148,11 +96,7 @@ function submitValue(varId: string) {
     return
   }
 
-  // Send to backend
-  mqtt.sendCommand('variables/set', {
-    id: varId,
-    value: numValue
-  })
+  playground.setVariableValue(varId, numValue)
 
   editingVar.value = null
 }
@@ -165,7 +109,8 @@ function handleKeydown(event: KeyboardEvent, varId: string) {
   }
 }
 
-function formatValue(value: number, units?: string): string {
+function formatValue(value: number | undefined, units?: string): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '--'
   const formatted = Number.isInteger(value) ? value.toString() : value.toFixed(3)
   return units ? `${formatted} ${units}` : formatted
 }

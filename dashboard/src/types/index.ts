@@ -94,6 +94,7 @@ export type WidgetType =
   | 'script_output'
   | 'variable_explorer'
   | 'variable_input'
+  | 'thermostat'
   | 'pid_loop'
   | 'status_messages'
   | 'image'
@@ -1563,6 +1564,7 @@ export const WIDGET_DEFAULTS: Record<WidgetType, Partial<WidgetConfig>> = {
   script_output: { w: 4, h: 3, minW: 2, minH: 2 },
   variable_explorer: { w: 3, h: 4, minW: 2, minH: 2 },
   variable_input: { w: 2, h: 3, minW: 1, minH: 2 },
+  thermostat: { w: 2, h: 3, minW: 1, minH: 2 },
   pid_loop: { w: 2, h: 3, minW: 2, minH: 2 },
   status_messages: { w: 3, h: 2, minW: 2, minH: 2 },
   image: { w: 2, h: 2, minW: 1, minH: 1 },
