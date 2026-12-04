@@ -3893,6 +3893,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
       script_output: { w: 8, h: 6 },
       variable_explorer: { w: 6, h: 8 },
       variable_input: { w: 4, h: 6 },
+      thermostat: { w: 4, h: 6 },
       status_messages: { w: 6, h: 4 },
       image: { w: 4, h: 4 },
       gc_chromatogram: { w: 8, h: 8 },

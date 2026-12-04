@@ -92,6 +92,7 @@ export const widgetComponents: Record<string, ReturnType<typeof defineAsyncCompo
   script_output: defineWidgetComponent(() => import('./ScriptOutputWidget.vue')),
   variable_explorer: defineWidgetComponent(() => import('./VariableExplorerWidget.vue')),
   variable_input: defineWidgetComponent(() => import('./VariableInputWidget.vue')),
+  thermostat: defineWidgetComponent(() => import('./ThermostatWidget.vue')),
   pid_loop: defineWidgetComponent(() => import('./PidLoopWidget.vue')),
   heater_zone: defineWidgetComponent(() => import('./HeaterZoneWidget.vue')),
   status_messages: defineWidgetComponent(() => import('./StatusMessages.vue')),
@@ -332,6 +333,14 @@ export const availableWidgets: WidgetTypeInfo[] = [
     name: 'Variable Input',
     icon: '⎆',
     description: 'Input values for script parameters/constants',
+    needsChannel: false,
+    defaultSize: { w: 2, h: 3 }
+  },
+  {
+    type: 'thermostat',
+    name: 'Thermostat',
+    icon: '🌡️',
+    description: 'Setpoint entry for user variables with large ±1 step buttons',
     needsChannel: false,
     defaultSize: { w: 2, h: 3 }
   },
