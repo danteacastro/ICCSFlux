@@ -97,6 +97,29 @@ def _resolve_terminal_config(channel_type: str, requested: str):
     key = (requested or 'DIFFERENTIAL').upper().strip()
     return config_map.get(key, TC.DIFF)
 
+def _temperature_unit_key(unit_str) -> str:
+    """Canonicalize a unit string ('degF', '°F', 'F', 'K', ...) to 'c'/'f'/'k'/'r'.
+    Unrecognized or empty -> 'c' (DAQmx's own default)."""
+    u = str(unit_str or '').strip().lower().lstrip('°').replace('deg', '').strip()
+    return u if u in ('f', 'k', 'r') else 'c'
+
+def _c_to_unit(value_c: float, key: str) -> float:
+    """Convert a Celsius value to the given temperature unit key."""
+    if key == 'f':
+        return value_c * 9.0 / 5.0 + 32.0
+    if key == 'k':
+        return value_c + 273.15
+    if key == 'r':
+        return (value_c + 273.15) * 9.0 / 5.0
+    return value_c
+
+def _daqmx_temperature_units(key: str):
+    """nidaqmx TemperatureUnits for a unit key. Mirrors
+    daq_service/hardware_reader.get_temperature_units — without passing
+    units, DAQmx returns °C even for a channel configured °F."""
+    TU = nidaqmx.constants.TemperatureUnits
+    return {'f': TU.DEG_F, 'k': TU.K, 'r': TU.DEG_R}.get(key, TU.DEG_C)
+
 # ---------------------------------------------------------------------------
 # Hardware constants (extracted from inline magic numbers)
 # ---------------------------------------------------------------------------
@@ -1183,14 +1206,22 @@ class NIDAQmxHardware(HardwareInterface):
                     cjc_str = (ch.cjc_source or 'internal').upper().strip()
                     cjc_source = cjc_map.get(cjc_str, nidaqmx.constants.CJCSource.BUILT_IN)
                     is_constant = cjc_str in ('CONSTANT', 'CONST_VAL', 'CONSTANT_USER_VALUE')
-                    cjc_val = getattr(ch, 'cjc_value', 25.0) if is_constant else 25.0
+                    cjc_val_c = getattr(ch, 'cjc_value', 25.0) if is_constant else 25.0
 
-                    logger.info(f"Creating TC channel: {ch.name} ({full_path}) type={tc_type_str} cjc={ch.cjc_source}")
+                    # DAQmx interprets min/max and cjc_val in the channel's
+                    # units, so convert our °C values (cjc_value is °C, and
+                    # 0-100 °C is the DAQmx default range) to the chosen unit.
+                    unit_key = _temperature_unit_key(getattr(ch, 'unit', ''))
+                    logger.info(f"Creating TC channel: {ch.name} ({full_path}) type={tc_type_str} "
+                                f"cjc={ch.cjc_source} units={unit_key.upper()}")
                     task.ai_channels.add_ai_thrmcpl_chan(
                         full_path,
+                        min_val=_c_to_unit(0.0, unit_key),
+                        max_val=_c_to_unit(100.0, unit_key),
+                        units=_daqmx_temperature_units(unit_key),
                         thermocouple_type=tc_type,
                         cjc_source=cjc_source,
-                        cjc_val=cjc_val
+                        cjc_val=_c_to_unit(cjc_val_c, unit_key)
                     )
                 elif actual_type == 'current_input':
                     # Current input (e.g., NI 9203, 9207, 9208) - typically ±20mA.
@@ -1245,8 +1276,12 @@ class NIDAQmxHardware(HardwareInterface):
                     )
                     logger.info(f"Creating RTD channel: {ch.name} ({full_path}) "
                                f"type={rtd_type_str} wiring={getattr(ch, 'rtd_wiring', '4-wire')}")
+                    rtd_unit_key = _temperature_unit_key(getattr(ch, 'unit', ''))
                     task.ai_channels.add_ai_rtd_chan(
                         full_path,
+                        min_val=_c_to_unit(0.0, rtd_unit_key),
+                        max_val=_c_to_unit(100.0, rtd_unit_key),
+                        units=_daqmx_temperature_units(rtd_unit_key),
                         resistance_config=rtd_wiring,
                         rtd_type=rtd_type
                     )
