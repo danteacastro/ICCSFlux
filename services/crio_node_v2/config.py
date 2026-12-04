@@ -97,6 +97,10 @@ class ChannelConfig:
     scaled_min: Optional[float] = None
     scaled_max: Optional[float] = None
 
+    # Display/engineering unit ('°F', 'degF', 'mA', ...). For TC/RTD this
+    # selects the DAQmx temperature units — without it DAQmx returns °C.
+    unit: str = ''
+
     # Thermocouple specific
     thermocouple_type: Optional[str] = None
     cjc_source: str = 'internal'
@@ -287,6 +291,7 @@ class ChannelConfig:
             pre_scaled_max=float(data['pre_scaled_max']) if data.get('pre_scaled_max') is not None else None,
             scaled_min=float(data['scaled_min']) if data.get('scaled_min') is not None else None,
             scaled_max=float(data['scaled_max']) if data.get('scaled_max') is not None else None,
+            unit=str(data.get('unit') or data.get('units') or ''),
             thermocouple_type=tc_type,
             cjc_source=data.get('cjc_source', 'internal'),
             cjc_value=float(data.get('cjc_value', 25.0)),
@@ -445,6 +450,7 @@ class NodeConfig:
                     'pre_scaled_max': ch.pre_scaled_max,
                     'scaled_min': ch.scaled_min,
                     'scaled_max': ch.scaled_max,
+                    'unit': ch.unit,
                     'thermocouple_type': ch.thermocouple_type,
                     'cjc_source': ch.cjc_source,
                     'cjc_value': ch.cjc_value,

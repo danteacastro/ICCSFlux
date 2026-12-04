@@ -2625,7 +2625,18 @@ export function useMqtt(prefix: string = 'nisystem') {
    * Not crypto-grade — just for detecting config drift.
    */
   function hashConfig(obj: any): string {
-    const str = JSON.stringify(obj, Object.keys(obj).sort())
+    // Deterministic deep serialization with sorted keys. (Previously the
+    // top-level key list was passed as a JSON.stringify replacer, which
+    // filters keys at EVERY depth — each channel serialized as {} and the
+    // hash ignored channel content.)
+    const stable = (v: any): string => {
+      if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null'
+      if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']'
+      return '{' + Object.keys(v).sort()
+        .filter(k => v[k] !== undefined)
+        .map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}'
+    }
+    const str = stable(obj)
     let hash = 5381
     for (let i = 0; i < str.length; i++) {
       hash = ((hash << 5) + hash + str.charCodeAt(i)) & 0x7fffffff

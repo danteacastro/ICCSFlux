@@ -4071,6 +4071,13 @@ Unit conversions:
             client.subscribe(f"{base}/config/channel/bulk-delete")
             client.subscribe(f"{base}/config/channel/bulk-update")
 
+            # cRIO commands from the dashboard (Push button, save auto-push,
+            # node list). The handlers existed but these were never
+            # subscribed, so dashboard pushes were silently dropped and the
+            # sync badge stayed "out of sync" after a "successful" Push.
+            client.subscribe(f"{base}/crio/push-config")
+            client.subscribe(f"{base}/crio/list")
+
             # Subscribe to schedule topics
             client.subscribe(f"{base}/schedule/set")
             client.subscribe(f"{base}/schedule/enable")
@@ -12769,8 +12776,13 @@ Unit conversions:
                     val = getattr(channel, attr, None)
                     if val is not None:
                         ch_dict[attr] = val
-                if hasattr(channel, 'unit') and channel.unit:
-                    ch_dict['unit'] = channel.unit
+                # Backend ChannelConfig names this field 'units' (not 'unit'):
+                # checking 'unit' meant backend pushes never carried a unit,
+                # so remote TC/RTD channels fell back to °C whenever the
+                # backend (rather than the dashboard) pushed.
+                ch_units = getattr(channel, 'units', '') or getattr(channel, 'unit', '')
+                if ch_units:
+                    ch_dict['unit'] = ch_units
                 # Alarm configuration (ISA-18.2)
                 if hasattr(channel, 'alarm_enabled'):
                     ch_dict['alarm_enabled'] = channel.alarm_enabled
@@ -13002,8 +13014,13 @@ Unit conversions:
                     val = getattr(channel, attr, None)
                     if val is not None:
                         ch_dict[attr] = val
-                if hasattr(channel, 'unit') and channel.unit:
-                    ch_dict['unit'] = channel.unit
+                # Backend ChannelConfig names this field 'units' (not 'unit'):
+                # checking 'unit' meant backend pushes never carried a unit,
+                # so remote TC/RTD channels fell back to °C whenever the
+                # backend (rather than the dashboard) pushed.
+                ch_units = getattr(channel, 'units', '') or getattr(channel, 'unit', '')
+                if ch_units:
+                    ch_dict['unit'] = ch_units
                 # Alarm configuration (ISA-18.2)
                 if hasattr(channel, 'alarm_enabled'):
                     ch_dict['alarm_enabled'] = channel.alarm_enabled
@@ -13216,8 +13233,13 @@ Unit conversions:
                     ch_dict['default_value'] = channel.default_state
 
                 # Unit
-                if hasattr(channel, 'unit') and channel.unit:
-                    ch_dict['unit'] = channel.unit
+                # Backend ChannelConfig names this field 'units' (not 'unit'):
+                # checking 'unit' meant backend pushes never carried a unit,
+                # so remote TC/RTD channels fell back to °C whenever the
+                # backend (rather than the dashboard) pushed.
+                ch_units = getattr(channel, 'units', '') or getattr(channel, 'unit', '')
+                if ch_units:
+                    ch_dict['unit'] = ch_units
 
                 # Alarm configuration (ISA-18.2)
                 if hasattr(channel, 'alarm_enabled'):

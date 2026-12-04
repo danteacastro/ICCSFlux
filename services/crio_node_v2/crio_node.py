@@ -1141,6 +1141,7 @@ class CRIONodeV2:
                 name=name,
                 physical_channel=ch_data.get('physical_channel', ''),
                 channel_type=channel_type,
+                unit=str(ch_data.get('unit') or ch_data.get('units') or ''),
                 # Scaling — linear
                 scale_slope=ch_data.get('scale_slope', 1.0),
                 scale_offset=ch_data.get('scale_offset', 0.0),
@@ -1275,6 +1276,7 @@ class CRIONodeV2:
                     'physical_channel': getattr(ch, 'physical_channel', ''),
                     'channel_type': getattr(ch, 'channel_type', 'voltage_input'),
                     'thermocouple_type': getattr(ch, 'thermocouple_type', 'K'),
+                    'unit': getattr(ch, 'unit', ''),
                     'voltage_range': getattr(ch, 'voltage_range', 10.0),
                     'current_range_ma': getattr(ch, 'current_range_ma', 20.0),
                     'terminal_config': getattr(ch, 'terminal_config', 'differential'),
