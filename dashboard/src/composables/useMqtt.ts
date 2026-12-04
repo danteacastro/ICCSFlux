@@ -392,6 +392,17 @@ const isAnyNodeAcquiring = computed(() => {
   return false
 })
 
+// Topics under nisystem/nodes/{id}/ that are commands sent TO a node (the
+// node subscribes to config/#, commands/#, system/#, session/#, script/#,
+// alarm/#), minus the node's own replies that live under those prefixes.
+const NODE_INBOUND_COMMAND_RE =
+  /^(config\/(?!response$)|commands\/|system\/|session\/(?!status$)|script\/(?!(status|values|output)$)|alarm\/)/
+function isNodeOriginatedTopic(restOfTopic: string): boolean {
+  return !NODE_INBOUND_COMMAND_RE.test(restOfTopic)
+}
+// Node-published topics whose config_version is the config the node is running.
+const NODE_VERSION_REPORT_TOPICS = new Set(['status/system', 'heartbeat', 'config/response'])
+
 // Node staleness check — marks nodes offline when no message received for 15s
 let _nodeStalenessInterval: ReturnType<typeof setInterval> | null = null
 if (!_nodeStalenessInterval) {
@@ -617,11 +628,16 @@ export function useMqtt(prefix: string = 'nisystem') {
         batchDebug.value.msg_node_match++
         const [, nodeId, restOfTopic] = nodeMatch as [string, string, string]
 
-        // Update node registry when we receive any message from a node
+        // Update node registry when we receive a message FROM a node.
+        // Commands published TO the node (e.g. the backend's config/full push,
+        // which carries the new config_version) share the node's topic prefix
+        // and used to mark an unreachable cRIO "online" and "synced".
         try {
-          if (payload.node_id || nodeId) {
+          if ((payload.node_id || nodeId) && isNodeOriginatedTopic(restOfTopic)) {
             const existingNode = knownNodes.value.get(nodeId)
-            const reportedVersion = payload.config_version || existingNode?.configVersion
+            // Only the node's own reports carry the version it is RUNNING.
+            const reportedVersion = (NODE_VERSION_REPORT_TOPICS.has(restOfTopic) && payload.config_version)
+              || existingNode?.configVersion
 
             // Track cRIO config versions for sync indicator
             if (nodeId.startsWith('crio') && reportedVersion) {

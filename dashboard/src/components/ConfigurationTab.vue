@@ -320,21 +320,31 @@ const projectMode = computed(() => {
 const isCdaqMode = computed(() => projectMode.value === 'cdaq')
 const isRemoteMode = computed(() => projectMode.value === 'crio' || projectMode.value === 'opto22')
 
-// Recompute local config hashes for each cRIO node when channels change.
-// This lets the Push button detect local edits that haven't been pushed yet.
+// The config payload pushed to remote nodes (cRIO/Opto22). Single source for
+// the Push button, save auto-push, and the sync watcher below — the watcher
+// must hash exactly what a push sends, or the badge flips to "out of sync"
+// right after a confirmed push whenever the channel list is re-rendered.
+function buildRemoteConfigPayload() {
+  const channelConfigs = Object.values(store.channels || {})
+  return {
+    channels: channelConfigs,
+    scripts: backendScripts.scriptsList.value || [],
+    safe_state_outputs: channelConfigs
+      .filter((ch) => ch.channel_type === 'digital_output')
+      .map((ch) => ch.name),
+    scan_rate_hz: store.status?.scan_rate_hz || 4,
+    publish_rate_hz: store.status?.publish_rate_hz || 4
+  }
+}
+
+// Recompute local config hashes for each cRIO node when anything a push
+// would send changes. This lets the Push button detect unpushed local edits.
 watch(
-  () => JSON.stringify(store.channels),
+  () => JSON.stringify(buildRemoteConfigPayload()),
   () => {
     if (referencedCrioNodeIds.value.size === 0) return
 
-    // Build the same config payload shape that autoPushToRemoteNodes sends
-    const channelConfigs = Object.values(store.channels || {})
-    const configPayload = {
-      channels: channelConfigs,
-      scan_rate_hz: store.status?.scan_rate_hz || 4,
-      publish_rate_hz: store.status?.publish_rate_hz || 4
-    }
-    const hash = mqtt.hashConfig(configPayload)
+    const hash = mqtt.hashConfig(buildRemoteConfigPayload())
 
     // Update local hash for every referenced cRIO node
     for (const nodeId of referencedCrioNodeIds.value) {
@@ -3425,27 +3435,8 @@ function pushConfigToCrio(node: any) {
     return
   }
 
-  // Get current channel configs from store
-  const channelConfigs = Object.values(store.channels || {})
-
-  // Get scripts from store (if available)
-  const scripts = backendScripts.scriptsList.value || []
-
-  // Get safe state outputs (all DO channels)
-  const safeStateOutputs = channelConfigs
-    .filter((ch) => ch.channel_type === 'digital_output')
-    .map((ch) => ch.name)
-
-  // Push config to cRIO
-  mqtt.pushCrioConfig(node.node_id, {
-    channels: channelConfigs,
-    scripts: scripts,
-    safe_state_outputs: safeStateOutputs,
-    scan_rate_hz: store.status?.scan_rate_hz || 4,
-    publish_rate_hz: store.status?.publish_rate_hz || 4
-  })
-
-  showFeedback('info', `Pushing config to ${node.node_id}...`)
+  mqtt.pushCrioConfig(node.node_id, buildRemoteConfigPayload())
+  trackPendingPushes([node.node_id])
 }
 
 // Push current project config to an Opto22 node
@@ -3460,35 +3451,17 @@ function pushConfigToOpto22(node: any) {
     return
   }
 
-  // Get current channel configs from store
-  const channelConfigs = Object.values(store.channels || {})
-
-  // Get scripts from store (if available)
-  const scripts = backendScripts.scriptsList.value || []
-
-  // Get safe state outputs (all DO channels)
-  const safeStateOutputs = channelConfigs
-    .filter((ch) => ch.channel_type === 'digital_output')
-    .map((ch) => ch.name)
-
   // Push config to Opto22 (uses same mechanism as cRIO)
-  mqtt.pushCrioConfig(node.node_id, {
-    channels: channelConfigs,
-    scripts: scripts,
-    safe_state_outputs: safeStateOutputs,
-    scan_rate_hz: store.status?.scan_rate_hz || 4,
-    publish_rate_hz: store.status?.publish_rate_hz || 4
-  })
-
-  showFeedback('info', `Pushing config to ${node.node_id}...`)
+  mqtt.pushCrioConfig(node.node_id, buildRemoteConfigPayload())
+  trackPendingPushes([node.node_id])
 }
 
 // Auto-push config to all connected remote nodes (cRIO and Opto22)
 // Called after successful save if there are remote channels in the project.
 // No-op in cDAQ mode — there are no remote nodes to push to.
-function autoPushToRemoteNodes() {
-  if (!mqtt.connected.value) return
-  if (isCdaqMode.value) return  // cDAQ: PC is the controller, nothing to push
+function autoPushToRemoteNodes(): number {
+  if (!mqtt.connected.value) return 0
+  if (isCdaqMode.value) return 0  // cDAQ: PC is the controller, nothing to push
 
   // Find all unique node IDs from channels with source_type === 'crio' or 'opto22'
   const crioNodeIds = new Set<string>()
@@ -3502,24 +3475,10 @@ function autoPushToRemoteNodes() {
   }
 
   const totalNodes = crioNodeIds.size + opto22NodeIds.size
-  if (totalNodes === 0) return  // No remote channels
+  if (totalNodes === 0) return 0  // No remote channels
 
-  // Get current channel configs from store
-  const channelConfigs = Object.values(store.channels || {})
-  const scripts = backendScripts.scriptsList.value || []
-  const safeStateOutputs = channelConfigs
-    .filter((ch) => ch.channel_type === 'digital_output')
-    .map((ch) => ch.name)
-
-  const configPayload = {
-    channels: channelConfigs,
-    scripts: scripts,
-    safe_state_outputs: safeStateOutputs,
-    scan_rate_hz: store.status?.scan_rate_hz || 4,
-    publish_rate_hz: store.status?.publish_rate_hz || 4
-  }
-
-  let pushedCount = 0
+  const configPayload = buildRemoteConfigPayload()
+  const pushedNodeIds: string[] = []
 
   // Push to each cRIO node
   for (const nodeId of crioNodeIds) {
@@ -3530,7 +3489,7 @@ function autoPushToRemoteNodes() {
     }
     mqtt.pushCrioConfig(nodeId, configPayload)
     console.log(`Auto-pushed config to cRIO: ${nodeId}`)
-    pushedCount++
+    pushedNodeIds.push(nodeId)
   }
 
   // Push to each Opto22 node
@@ -3542,15 +3501,46 @@ function autoPushToRemoteNodes() {
     }
     mqtt.pushCrioConfig(nodeId, configPayload)  // Same push mechanism
     console.log(`Auto-pushed config to Opto22: ${nodeId}`)
-    pushedCount++
+    pushedNodeIds.push(nodeId)
   }
 
-  if (pushedCount > 0) {
-    const parts = []
-    if (crioNodeIds.size > 0) parts.push(`${crioNodeIds.size} cRIO`)
-    if (opto22NodeIds.size > 0) parts.push(`${opto22NodeIds.size} Opto22`)
-    showFeedback('info', `Config pushed to ${parts.join(' + ')} node(s)`)
+  // Success is reported only when the node confirms (onCrioResponse) —
+  // previously this said "Config pushed" before anything had arrived.
+  trackPendingPushes(pushedNodeIds)
+  return pushedNodeIds.length
+}
+
+// --- Pending remote pushes: report the node's ACK, not the send ---------
+// Backend retries 3 x 15 s, then publishes a failure on crio/response. This
+// fallback covers the backend never answering at all (down, not subscribed).
+const PUSH_CONFIRM_TIMEOUT_MS = 50_000
+const pendingPushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function trackPendingPushes(nodeIds: string[]) {
+  if (nodeIds.length === 0) return
+  for (const nodeId of nodeIds) {
+    const prev = pendingPushTimers.get(nodeId)
+    if (prev) clearTimeout(prev)
+    pendingPushTimers.set(nodeId, setTimeout(() => {
+      pendingPushTimers.delete(nodeId)
+      showFeedback('error', `No confirmation from ${nodeId} — config may NOT be applied. Check the node and Push again.`, 10000)
+    }, PUSH_CONFIRM_TIMEOUT_MS))
   }
+  showFeedback('info', `Pushing config to ${nodeIds.join(', ')} — waiting for confirmation…`, PUSH_CONFIRM_TIMEOUT_MS)
+}
+
+function resolvePendingPush(nodeId: string | undefined): boolean {
+  if (!nodeId) return false
+  const timer = pendingPushTimers.get(nodeId)
+  if (!timer) return false
+  clearTimeout(timer)
+  pendingPushTimers.delete(nodeId)
+  return true
+}
+
+function clearPendingPushes() {
+  for (const timer of pendingPushTimers.values()) clearTimeout(timer)
+  pendingPushTimers.clear()
 }
 
 // Generate smart channel name from physical channel
@@ -4051,16 +4041,17 @@ function applyConfigChanges() {
   })
 
   // Push to remote nodes only in cRIO/Opto22 mode (no-op guard inside too)
-  if (!isCdaqMode.value) {
-    autoPushToRemoteNodes()
+  if (!isCdaqMode.value && autoPushToRemoteNodes() === 0) {
+    showFeedback('warning', 'No online remote nodes to push to — config not sent to hardware', 6000)
   }
 
   // Save current widget layout to localStorage so it persists across page reloads
   store.saveLayoutToStorage()
 
-  showFeedback('info', isCdaqMode.value
-    ? 'Applying configuration to local hardware...'
-    : 'Pushing configuration to hardware...')
+  // Remote modes: autoPushToRemoteNodes shows "waiting for confirmation".
+  if (isCdaqMode.value) {
+    showFeedback('info', 'Applying configuration to local hardware...')
+  }
   configDirty.value = false
 }
 
@@ -5769,10 +5760,13 @@ onMounted(() => {
   })
 
   unsubCrioResponse = mqtt.onCrioResponse((result) => {
+    resolvePendingPush(result.node_id)
+    // Keep "waiting for confirmation" up while other pushed nodes are pending.
+    const stillWaiting = pendingPushTimers.size > 0
     if (result.success) {
-      showFeedback('success', result.message || 'Config pushed to cRIO')
+      if (!stillWaiting) showFeedback('success', result.message || 'Config confirmed by node')
     } else {
-      showFeedback('error', result.message || 'Failed to push config to cRIO')
+      showFeedback('error', result.message || result.error || 'Node rejected the config push', 10000)
     }
   })
 
@@ -5795,6 +5789,7 @@ onBeforeUnmount(() => {
   showDiscoveryPanel.value = false
   if (unsubDiscovery) { unsubDiscovery(); unsubDiscovery = null }
   if (unsubCrioResponse) { unsubCrioResponse(); unsubCrioResponse = null }
+  clearPendingPushes()
   if (unsubConfigUpdate) { unsubConfigUpdate(); unsubConfigUpdate = null }
   if (unsubSystemUpdate) { unsubSystemUpdate(); unsubSystemUpdate = null }
 })
